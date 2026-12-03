@@ -4,6 +4,7 @@ import { MongoClient,ObjectId } from "mongodb";
 
 const app = express();
 const port = 8000;
+app.use(express.json());
 
 const client = new MongoClient(process.env.MONGODB_URI);
 

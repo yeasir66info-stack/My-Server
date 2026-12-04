@@ -8,34 +8,63 @@ const app = express();
 const port = process.env.PORT || 8000;
 const jwtSecret = process.env.JWT_SECRET || "dev-secret-change-in-production";
 
+const allowedOrigins = [
+  "http://localhost:3000",
+  ...(process.env.CLIENT_URL
+    ? process.env.CLIENT_URL.split(",").map((url) => url.trim()).filter(Boolean)
+    : []),
+];
+
 app.use(
   cors({
-    origin: process.env.CLIENT_URL || "http://localhost:3000",
+    origin(origin, callback) {
+      if (!origin) return callback(null, true);
+      const isAllowed =
+        allowedOrigins.includes(origin) || origin.endsWith(".vercel.app");
+      if (isAllowed) {
+        return callback(null, true);
+      }
+      return callback(new Error("Not allowed by CORS"));
+    },
     credentials: true,
   })
 );
 app.use(express.json());
 
-const client = new MongoClient(process.env.MONGODB_URI);
+const uri = process.env.MONGODB_URI;
+const client = uri ? new MongoClient(uri) : null;
 
+let isConnected = false;
 let eventsCollection;
 let joinedEventsCollection;
 let usersCollection;
 
 async function connectToMongoDB() {
-  try {
-    await client.connect();
-    console.log("You successfully connected to MongoDB!");
+  if (isConnected && eventsCollection && joinedEventsCollection && usersCollection) {
+    return;
+  }
+  if (!client) {
+    throw new Error("MONGODB_URI is not defined in environment variables.");
+  }
 
-    const db = client.db("social_development_db");
-    eventsCollection = db.collection("events");
-    joinedEventsCollection = db.collection("joinedEvents");
-    usersCollection = db.collection("users");
+  await client.connect();
+  isConnected = true;
+
+  const db = client.db(process.env.DB_NAME || "social_development_db");
+  eventsCollection = db.collection("events");
+  joinedEventsCollection = db.collection("joinedEvents");
+  usersCollection = db.collection("users");
+}
+
+app.use(async (req, res, next) => {
+  try {
+    await connectToMongoDB();
+    next();
   } catch (err) {
     console.error("MongoDB connection error:", err);
-    process.exit(1);
+    res.status(500).json({ message: "Database connection failed." });
   }
-}
+});
 
 function verifyToken(req, res, next) {
   const authHeader = req.headers.authorization;
@@ -381,8 +410,17 @@ app.get("/api/joined-events", verifyToken, async (req, res) => {
   }
 });
 
-connectToMongoDB().then(() => {
-  app.listen(port, () => {
-    console.log(`Server listening on port ${port}`);
-  });
-});
+if (!process.env.VERCEL) {
+  connectToMongoDB()
+    .then(() => {
+      app.listen(port, () => {
+        console.log(`Server listening on port ${port}`);
+      });
+    })
+    .catch((err) => {
+      console.error("Failed to start server:", err);
+      process.exit(1);
+    });
+}
+
+export default app;

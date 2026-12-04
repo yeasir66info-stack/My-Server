@@ -16,11 +16,11 @@ app.use(
 );
 app.use(express.json());
 
-
 const client = new MongoClient(process.env.MONGODB_URI);
 
 let eventsCollection;
 let joinedEventsCollection;
+let usersCollection;
 
 async function connectToMongoDB() {
   try {
@@ -30,6 +30,7 @@ async function connectToMongoDB() {
     const db = client.db("social_development_db");
     eventsCollection = db.collection("events");
     joinedEventsCollection = db.collection("joinedEvents");
+    usersCollection = db.collection("users");
   } catch (err) {
     console.error("MongoDB connection error:", err);
     process.exit(1);
@@ -39,7 +40,9 @@ async function connectToMongoDB() {
 function verifyToken(req, res, next) {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
-    return res.status(401).json({ message: "Unauthorized access. Token missing." });
+    return res
+      .status(401)
+      .json({ message: "Unauthorized access. Token missing." });
   }
 
   const token = authHeader.split(" ")[1];
@@ -62,17 +65,48 @@ app.get("/", (req, res) => {
   res.send("Social Development Events Platform Server is running.");
 });
 
-app.post("/api/auth/token", (req, res) => {
-  const { email, name, role = "user" } = req.body;
-  if (!email) {
-    return res.status(400).json({ message: "Email is required to issue token." });
+app.post("/api/auth/token", async (req, res) => {
+  try {
+    const { email, name, photoURL = "", role = "user" } = req.body;
+    if (!email) {
+      return res
+        .status(400)
+        .json({ message: "Email is required to issue token." });
+    }
+
+    const normalizedEmail = email.trim().toLowerCase();
+    const displayName = (name && name.trim()) || normalizedEmail.split("@")[0];
+
+    await usersCollection.updateOne(
+      { email: normalizedEmail },
+      {
+        $set: {
+          email: normalizedEmail,
+          name: displayName,
+          photoURL: photoURL.trim(),
+          role,
+          lastLoginAt: new Date(),
+        },
+        $setOnInsert: {
+          createdAt: new Date(),
+        },
+      },
+      { upsert: true }
+    );
+
+    const token = jwt.sign(
+      { email: normalizedEmail, name: displayName, role },
+      jwtSecret,
+      { expiresIn: "7d" }
+    );
+
+    res.json({ token });
+  } catch (err) {
+    console.error("Auth token error:", err);
+    res
+      .status(500)
+      .json({ message: "Failed to save user and issue token." });
   }
-
-  const token = jwt.sign({ email: email.toLowerCase(), name, role }, jwtSecret, {
-    expiresIn: "7d",
-  });
-
-  res.json({ token });
 });
 
 app.get("/api/events/recent", async (req, res) => {
@@ -86,18 +120,21 @@ app.get("/api/events/recent", async (req, res) => {
 
     res.json(events);
   } catch (err) {
-    res.status(500).json({ message: "Failed to fetch recent upcoming events." });
+    res
+      .status(500)
+      .json({ message: "Failed to fetch recent upcoming events." });
   }
 });
 
 app.get("/api/events", async (req, res) => {
   try {
     const today = getStartOfToday();
-    const { type, search } = req.query;
+    const { eventType, type, search } = req.query;
+    const category = eventType || type;
 
     const query = { eventDate: { $gte: today } };
-    if (type && type !== "All") {
-      query.eventType = type;
+    if (category && category !== "All") {
+      query.eventType = category;
     }
     if (search && search.trim()) {
       query.title = { $regex: search.trim(), $options: "i" };
@@ -132,18 +169,32 @@ app.get("/api/events/:id", async (req, res) => {
   }
 });
 
-
 app.post("/api/events", verifyToken, async (req, res) => {
   try {
-    const { title, description, eventType, thumbnail, location, eventDate } = req.body;
+    const { title, description, eventType, thumbnail, location, eventDate } =
+      req.body;
 
-    if (!title || !description || !eventType || !thumbnail || !location || !eventDate) {
-      return res.status(400).json({ message: "All event fields are required." });
+    if (
+      !title ||
+      !description ||
+      !eventType ||
+      !thumbnail ||
+      !location ||
+      !eventDate
+    ) {
+      return res
+        .status(400)
+        .json({ message: "All event fields are required." });
     }
 
     const parsedDate = new Date(eventDate);
-    if (Number.isNaN(parsedDate.getTime()) || parsedDate < getStartOfToday()) {
-      return res.status(400).json({ message: "Event date must be in the future." });
+    if (
+      Number.isNaN(parsedDate.getTime()) ||
+      parsedDate < getStartOfToday()
+    ) {
+      return res
+        .status(400)
+        .json({ message: "Event date must be in the future." });
     }
 
     const newEvent = {
@@ -182,7 +233,6 @@ app.get("/api/my-events", verifyToken, async (req, res) => {
   }
 });
 
-
 app.patch("/api/events/:id", verifyToken, async (req, res) => {
   try {
     const { id } = req.params;
@@ -190,24 +240,40 @@ app.patch("/api/events/:id", verifyToken, async (req, res) => {
       return res.status(400).json({ message: "Invalid event ID." });
     }
 
-    const existingEvent = await eventsCollection.findOne({ _id: new ObjectId(id) });
+    const existingEvent = await eventsCollection.findOne({
+      _id: new ObjectId(id),
+    });
     if (!existingEvent) {
       return res.status(404).json({ message: "Event not found." });
     }
 
     if (existingEvent.createdByEmail !== req.user.email.toLowerCase()) {
-      return res.status(403).json({ message: "You can only update your own events." });
+      return res
+        .status(403)
+        .json({ message: "You can only update your own events." });
     }
 
-    const allowedFields = ["title", "description", "eventType", "thumbnail", "location", "eventDate"];
+    const allowedFields = [
+      "title",
+      "description",
+      "eventType",
+      "thumbnail",
+      "location",
+      "eventDate",
+    ];
     const updateData = {};
 
     for (const field of allowedFields) {
       if (req.body[field] !== undefined) {
         if (field === "eventDate") {
           const parsedDate = new Date(req.body.eventDate);
-          if (Number.isNaN(parsedDate.getTime()) || parsedDate < getStartOfToday()) {
-            return res.status(400).json({ message: "Event date must be in the future." });
+          if (
+            Number.isNaN(parsedDate.getTime()) ||
+            parsedDate < getStartOfToday()
+          ) {
+            return res
+              .status(400)
+              .json({ message: "Event date must be in the future." });
           }
           updateData.eventDate = parsedDate;
         } else {
@@ -227,7 +293,6 @@ app.patch("/api/events/:id", verifyToken, async (req, res) => {
   }
 });
 
-
 app.delete("/api/events/:id", verifyToken, async (req, res) => {
   try {
     const { id } = req.params;
@@ -235,13 +300,17 @@ app.delete("/api/events/:id", verifyToken, async (req, res) => {
       return res.status(400).json({ message: "Invalid event ID." });
     }
 
-    const existingEvent = await eventsCollection.findOne({ _id: new ObjectId(id) });
+    const existingEvent = await eventsCollection.findOne({
+      _id: new ObjectId(id),
+    });
     if (!existingEvent) {
       return res.status(404).json({ message: "Event not found." });
     }
 
     if (existingEvent.createdByEmail !== req.user.email.toLowerCase()) {
-      return res.status(403).json({ message: "You can only delete your own events." });
+      return res
+        .status(403)
+        .json({ message: "You can only delete your own events." });
     }
 
     const result = await eventsCollection.deleteOne({ _id: new ObjectId(id) });
@@ -270,7 +339,9 @@ app.post("/api/events/:id/join", verifyToken, async (req, res) => {
     });
 
     if (alreadyJoined) {
-      return res.status(409).json({ message: "You have already joined this event." });
+      return res
+        .status(409)
+        .json({ message: "You have already joined this event." });
     }
 
     const joinRecord = {
@@ -295,7 +366,6 @@ app.post("/api/events/:id/join", verifyToken, async (req, res) => {
     res.status(500).json({ message: "Failed to join event." });
   }
 });
-
 
 app.get("/api/joined-events", verifyToken, async (req, res) => {
   try {
